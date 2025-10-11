@@ -199,6 +199,13 @@ impl ContentStore {
             return Ok((storage_id, location, true));
         }
 
+        if storage_id != chunk.id {
+            if let Some(location) = self.get_chunk_location(&chunk.id)? {
+                self.increment_ref_count(&chunk.id)?;
+                return Ok((chunk.id, location, true));
+            }
+        }
+
         let compressed = self.compress_chunk(&encrypted)?;
 
         let permit =
