@@ -44,11 +44,7 @@ impl ContentDefinedChunker {
 
     /// Chunk data from a reader, yielding chunks as they're found
     #[allow(dead_code)]
-    pub fn chunk_stream<R: Read>(
-        &mut self,
-        mut reader: R,
-        base_offset: u64,
-    ) -> Result<Vec<Chunk>> {
+    pub fn chunk_stream<R: Read>(&mut self, mut reader: R, base_offset: u64) -> Result<Vec<Chunk>> {
         let mut chunks = Vec::new();
         let mut buffer = vec![0u8; 64 * 1024]; // 64KB read buffer
         let mut eof = false;
@@ -62,9 +58,11 @@ impl ContentDefinedChunker {
                     for &byte in &buffer[..n] {
                         self.add_byte(byte);
                         bytes_processed += 1;
-                        
+
                         // Check for chunk boundary
-                        if self.should_split() || self.chunk_buffer.len() >= self.config.max_chunk_size {
+                        if self.should_split()
+                            || self.chunk_buffer.len() >= self.config.max_chunk_size
+                        {
                             if self.chunk_buffer.len() >= self.config.min_chunk_size {
                                 let chunk = self.create_chunk(current_chunk_start)?;
                                 chunks.push(chunk);
@@ -94,7 +92,7 @@ impl ContentDefinedChunker {
         for &byte in data {
             self.add_byte(byte);
             bytes_processed += 1;
-            
+
             // Check for chunk boundary
             if self.should_split() || self.chunk_buffer.len() >= self.config.max_chunk_size {
                 if self.chunk_buffer.len() >= self.config.min_chunk_size {
@@ -124,16 +122,20 @@ impl ContentDefinedChunker {
                 // Remove old byte from hash
                 self.hash = self.hash.wrapping_sub(
                     (old_byte as u64).wrapping_mul(
-                        self.polynomial.wrapping_pow((self.config.window_size - 1) as u32)
-                    )
+                        self.polynomial
+                            .wrapping_pow((self.config.window_size - 1) as u32),
+                    ),
                 );
             }
         }
 
         self.window.push_back(byte);
-        
+
         // Add new byte to hash
-        self.hash = self.hash.wrapping_mul(self.polynomial).wrapping_add(byte as u64);
+        self.hash = self
+            .hash
+            .wrapping_mul(self.polynomial)
+            .wrapping_add(byte as u64);
     }
 
     /// Determine if we should split at current position
@@ -152,12 +154,12 @@ impl ContentDefinedChunker {
     fn create_chunk(&mut self, offset: u64) -> Result<Chunk> {
         let data = std::mem::take(&mut self.chunk_buffer);
         let id = blake3::hash(&data);
-        
+
         // Reset chunker state
         self.window.clear();
         self.hash = 0;
         self.chunk_buffer.clear();
-        
+
         Ok(Chunk {
             id: *id.as_bytes(),
             data,
@@ -221,14 +223,14 @@ pub mod parallel {
         for (path, data) in files {
             let config = config.clone();
             let semaphore = semaphore.clone();
-            
+
             let task = task::spawn(async move {
                 let _permit = semaphore.acquire().await.unwrap();
                 let mut chunker = ContentDefinedChunker::new(config);
                 let chunks = chunker.chunk_data(&data, 0)?;
                 Ok::<_, crate::error::CheckpointError>((path, chunks))
             });
-            
+
             tasks.push(task);
         }
 
@@ -268,46 +270,53 @@ pub mod analysis {
             let mut stats = Self::default();
             let mut unique_chunks = std::collections::HashSet::new();
             let mut total_unique_size = 0u64;
-            
+
             stats.total_chunks = chunks.len();
             stats.min_chunk_size = chunks[0].data.len();
             stats.max_chunk_size = chunks[0].data.len();
-            
+
             for chunk in chunks {
                 let size = chunk.data.len();
                 stats.total_size += size as u64;
                 stats.min_chunk_size = stats.min_chunk_size.min(size);
                 stats.max_chunk_size = stats.max_chunk_size.max(size);
-                
+
                 // Histogram buckets: powers of 2
                 let bucket = (size / 1024).next_power_of_two().max(1);
                 *stats.size_histogram.entry(bucket).or_insert(0) += 1;
-                
+
                 // Deduplication analysis
                 if unique_chunks.insert(chunk.id) {
                     total_unique_size += size as u64;
                 }
             }
-            
+
             stats.avg_chunk_size = stats.total_size as f64 / stats.total_chunks as f64;
             stats.dedup_ratio = if stats.total_size > 0 {
                 total_unique_size as f64 / stats.total_size as f64
             } else {
                 1.0
             };
-            
+
             stats
         }
-        
+
         #[allow(dead_code)]
         pub fn print_report(&self) {
             println!("Chunking Statistics:");
             println!("  Total chunks: {}", self.total_chunks);
-            println!("  Total size: {} bytes ({:.2} MB)", self.total_size, self.total_size as f64 / 1024.0 / 1024.0);
-            println!("  Chunk sizes: {} - {} bytes", self.min_chunk_size, self.max_chunk_size);
+            println!(
+                "  Total size: {} bytes ({:.2} MB)",
+                self.total_size,
+                self.total_size as f64 / 1024.0 / 1024.0
+            );
+            println!(
+                "  Chunk sizes: {} - {} bytes",
+                self.min_chunk_size, self.max_chunk_size
+            );
             println!("  Average chunk size: {:.0} bytes", self.avg_chunk_size);
             println!("  Deduplication ratio: {:.2}%", self.dedup_ratio * 100.0);
-            
+
             if !self.size_histogram.is_empty() {
                 println!("  Size distribution:");
                 let mut buckets: Vec<_> = self.size_histogram.iter().collect();
@@ -329,7 +338,7 @@ mod tests {
         let chunker = FixedSizeChunker::new(1024);
         let data = vec![42u8; 3000]; // 3KB of data
         let chunks = chunker.chunk_data(&data, 0);
-        
+
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[0].data.len(), 1024);
         assert_eq!(chunks[1].data.len(), 1024);
@@ -344,11 +353,11 @@ mod tests {
             max_chunk_size: 2048,
             window_size: 64,
         };
-        
+
         let mut chunker = ContentDefinedChunker::new(config);
         let data = vec![42u8; 5000]; // 5KB of identical data
         let chunks = chunker.chunk_data(&data, 0).unwrap();
-        
+
         // With identical data, we should get deterministic chunking
         assert!(!chunks.is_empty());
         assert!(chunks.iter().all(|c| c.data.len() >= 100));
@@ -358,11 +367,23 @@ mod tests {
     #[test]
     fn test_chunking_stats() {
         let chunks = vec![
-            Chunk { id: [0; 32], data: vec![0; 1000], offset: 0 },
-            Chunk { id: [1; 32], data: vec![1; 2000], offset: 1000 },
-            Chunk { id: [0; 32], data: vec![0; 1000], offset: 3000 }, // Duplicate
+            Chunk {
+                id: [0; 32],
+                data: vec![0; 1000],
+                offset: 0,
+            },
+            Chunk {
+                id: [1; 32],
+                data: vec![1; 2000],
+                offset: 1000,
+            },
+            Chunk {
+                id: [0; 32],
+                data: vec![0; 1000],
+                offset: 3000,
+            }, // Duplicate
         ];
-        
+
         let stats = analysis::ChunkingStats::analyze(&chunks);
         assert_eq!(stats.total_chunks, 3);
         assert_eq!(stats.total_size, 4000);

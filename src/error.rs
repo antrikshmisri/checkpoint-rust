@@ -18,6 +18,9 @@ pub enum CheckpointError {
     #[error("Database error: {0}")]
     Database(#[from] lmdb::Error),
 
+    #[error("Compression error: {message}")]
+    Compression { message: String },
+
     #[error("Cryptography error: {message}")]
     Crypto { message: String },
 

@@ -1,30 +1,30 @@
+use crate::error::Result;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use crate::error::Result;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// Repository path
     pub repo_path: PathBuf,
-    
+
     /// Encryption mode
     pub encryption_mode: EncryptionMode,
-    
+
     /// Content-defined chunking configuration
     pub chunking: ChunkingConfig,
-    
+
     /// Compression configuration
     pub compression: CompressionConfig,
-    
+
     /// Concurrency settings
     pub concurrency: ConcurrencyConfig,
-    
+
     /// Storage settings
     pub storage: StorageConfig,
-    
+
     /// Ignore patterns
     pub ignore_patterns: Vec<String>,
-    
+
     /// Enable telemetry
     pub telemetry_enabled: bool,
 }
@@ -121,10 +121,19 @@ impl Default for CompressionConfig {
             level: 3,
             use_dictionaries: true,
             skip_extensions: vec![
-                "jpg".to_string(), "jpeg".to_string(), "png".to_string(), "gif".to_string(),
-                "mp4".to_string(), "mkv".to_string(), "avi".to_string(),
-                "zip".to_string(), "gz".to_string(), "bz2".to_string(), "xz".to_string(),
-                "7z".to_string(), "rar".to_string(),
+                "jpg".to_string(),
+                "jpeg".to_string(),
+                "png".to_string(),
+                "gif".to_string(),
+                "mp4".to_string(),
+                "mkv".to_string(),
+                "avi".to_string(),
+                "zip".to_string(),
+                "gz".to_string(),
+                "bz2".to_string(),
+                "xz".to_string(),
+                "7z".to_string(),
+                "rar".to_string(),
             ],
         }
     }
@@ -153,7 +162,7 @@ impl Default for StorageConfig {
 impl Config {
     pub fn load_or_default(repo_path: &PathBuf) -> Result<Self> {
         let config_path = repo_path.join("config.json");
-        
+
         if config_path.exists() {
             let content = std::fs::read_to_string(&config_path)?;
             let mut config: Config = serde_json::from_str(&content)?;
@@ -165,14 +174,14 @@ impl Config {
             Ok(config)
         }
     }
-    
+
     pub fn save(&self) -> Result<()> {
         let config_path = self.repo_path.join("config.json");
         let content = serde_json::to_string_pretty(self)?;
         std::fs::write(&config_path, content)?;
         Ok(())
     }
-    
+
     pub fn effective_worker_threads(&self) -> usize {
         if self.concurrency.worker_threads == 0 {
             num_cpus::get().max(1)
