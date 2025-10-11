@@ -11,7 +11,6 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
-
 pub const MASTER_KEY_SIZE: usize = 32;
 pub const CHUNK_KEY_SIZE: usize = 32;
 pub const NONCE_SIZE: usize = 24; // XChaCha20Poly1305 nonce size
@@ -55,12 +54,15 @@ pub struct CryptoEngine {
 
 impl CryptoEngine {
     /// Create a new repository with fresh keys
-    pub fn create_repo(passphrase: &str, mode: EncryptionMode) -> Result<(Self, EncryptedMasterKey)> {
+    pub fn create_repo(
+        passphrase: &str,
+        mode: EncryptionMode,
+    ) -> Result<(Self, EncryptedMasterKey)> {
         // Generate random master key
         let mut master_key = [0u8; MASTER_KEY_SIZE];
         OsRng.fill_bytes(&mut master_key);
 
-        // Generate signing key pair  
+        // Generate signing key pair
         let mut signing_key_bytes = [0u8; 32];
         OsRng.fill_bytes(&mut signing_key_bytes);
         let signing_key = SigningKey::from_bytes(&signing_key_bytes);
@@ -113,48 +115,59 @@ impl CryptoEngine {
     }
 
     /// Encrypt a chunk with content-addressed or private mode encryption
-    pub fn encrypt_chunk(&self, chunk_id: &[u8; 32], data: &[u8]) -> Result<EncryptedChunk> {
-        let salt = match self.mode {
+    pub fn encrypt_chunk(
+        &self,
+        plaintext_hash: &[u8; 32],
+        data: &[u8],
+    ) -> Result<([u8; 32], EncryptedChunk)> {
+        let (salt, storage_id) = match self.mode {
             EncryptionMode::Private => {
                 let mut salt = [0u8; 16];
                 OsRng.fill_bytes(&mut salt);
-                Some(salt)
+                let storage_id = self.derive_private_chunk_id(plaintext_hash, &salt)?;
+                (Some(salt), storage_id)
             }
-            EncryptionMode::SpaceEfficient => None,
+            EncryptionMode::SpaceEfficient => (None, *plaintext_hash),
         };
 
         let key = match salt {
-            Some(salt) => self.derive_chunk_key_with_salt(chunk_id, &salt)?,
-            None => self.derive_chunk_key(chunk_id)?,
+            Some(salt) => self.derive_chunk_key_with_salt(&storage_id, &salt)?,
+            None => self.derive_chunk_key(&storage_id)?,
         };
 
-        let cipher = XChaCha20Poly1305::new_from_slice(&key)
-            .map_err(|_| CheckpointError::Crypto {
+        let cipher =
+            XChaCha20Poly1305::new_from_slice(&key).map_err(|_| CheckpointError::Crypto {
                 message: "Failed to create cipher".to_string(),
             })?;
 
         let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
         let encrypted_data = cipher.encrypt(&nonce, data)?;
 
-        Ok(EncryptedChunk {
-            data: encrypted_data,
-            nonce: nonce.into(),
-            salt,
-        })
+        Ok((
+            storage_id,
+            EncryptedChunk {
+                data: encrypted_data,
+                nonce: nonce.into(),
+                salt,
+            },
+        ))
     }
 
     /// Decrypt a chunk
-    pub fn decrypt_chunk(&self, chunk_id: &[u8; 32], encrypted: &EncryptedChunk) -> Result<Vec<u8>> {
+    pub fn decrypt_chunk(
+        &self,
+        storage_id: &[u8; 32],
+        encrypted: &EncryptedChunk,
+    ) -> Result<Vec<u8>> {
         let key = match encrypted.salt {
-            Some(salt) => self.derive_chunk_key_with_salt(chunk_id, &salt)?,
-            None => self.derive_chunk_key(chunk_id)?,
+            Some(salt) => self.derive_chunk_key_with_salt(storage_id, &salt)?,
+            None => self.derive_chunk_key(storage_id)?,
         };
 
-        let cipher = XChaCha20Poly1305::new_from_slice(&key).map_err(|_| {
-            CheckpointError::Crypto {
+        let cipher =
+            XChaCha20Poly1305::new_from_slice(&key).map_err(|_| CheckpointError::Crypto {
                 message: "Failed to create cipher".to_string(),
-            }
-        })?;
+            })?;
 
         let nonce = XNonce::from_slice(&encrypted.nonce);
         let plaintext = cipher.decrypt(nonce, encrypted.data.as_slice())?;
@@ -179,6 +192,10 @@ impl CryptoEngine {
     #[allow(dead_code)]
     pub fn verifying_key(&self) -> &VerifyingKey {
         &self.keys.verifying_key
+    }
+
+    pub fn is_space_efficient(&self) -> bool {
+        matches!(self.mode, EncryptionMode::SpaceEfficient)
     }
 
     /// Derive chunk encryption key
@@ -228,13 +245,30 @@ impl CryptoEngine {
         Ok(key)
     }
 
+    fn derive_private_chunk_id(
+        &self,
+        plaintext_hash: &[u8; 32],
+        salt: &[u8; 16],
+    ) -> Result<[u8; 32]> {
+        let mut key_material = [0u8; 32];
+        let hk = Hkdf::<Sha256>::new(Some(salt), &self.keys.master_key);
+        hk.expand(b"checkpoint-chunk-address-v1", &mut key_material)
+            .map_err(|_| CheckpointError::Crypto {
+                message: "Failed to derive chunk address key".to_string(),
+            })?;
+
+        let mut hasher = blake3::Hasher::new_keyed(&key_material);
+        hasher.update(plaintext_hash);
+        Ok(*hasher.finalize().as_bytes())
+    }
+
     /// Encrypt master key with passphrase using Argon2
     fn encrypt_master_key(master_key: &[u8; 32], passphrase: &str) -> Result<EncryptedMasterKey> {
         let argon2 = Argon2::default();
-        
+
         // Generate salt and hash passphrase
         let salt = argon2::password_hash::SaltString::generate(&mut OsRng);
-        
+
         let password_hash = argon2
             .hash_password(passphrase.as_bytes(), &salt)
             .map_err(|e| CheckpointError::Crypto {
@@ -279,16 +313,12 @@ impl CryptoEngine {
     }
 
     /// Decrypt master key with passphrase
-    fn decrypt_master_key(
-        encrypted: &EncryptedMasterKey,
-        passphrase: &str,
-    ) -> Result<[u8; 32]> {
+    fn decrypt_master_key(encrypted: &EncryptedMasterKey, passphrase: &str) -> Result<[u8; 32]> {
         // Parse stored Argon2 hash
-        let parsed_hash = PasswordHash::new(&encrypted.argon2_hash).map_err(|e| {
-            CheckpointError::Crypto {
+        let parsed_hash =
+            PasswordHash::new(&encrypted.argon2_hash).map_err(|e| CheckpointError::Crypto {
                 message: format!("Failed to parse Argon2 hash: {}", e),
-            }
-        })?;
+            })?;
 
         // Verify passphrase
         let argon2 = Argon2::default();
@@ -335,7 +365,7 @@ impl SecureRandom {
     pub fn generate_otp() -> String {
         let mut bytes = [0u8; 6];
         OsRng.fill_bytes(&mut bytes);
-        
+
         // Convert to 6-digit numeric OTP
         let mut otp = 0u32;
         for &byte in &bytes {
@@ -343,7 +373,7 @@ impl SecureRandom {
         }
         format!("{:06}", otp % 1_000_000)
     }
-    
+
     #[allow(dead_code)]
     pub fn generate_session_key() -> [u8; 32] {
         let mut key = [0u8; 32];
@@ -365,10 +395,12 @@ mod tests {
         // Test chunk encryption/decryption
         let chunk_data = b"Hello, world! This is test chunk data.";
         let chunk_id = blake3::hash(chunk_data);
-        
-        let encrypted = crypto.encrypt_chunk(chunk_id.as_bytes(), chunk_data).unwrap();
-        let decrypted = crypto.decrypt_chunk(chunk_id.as_bytes(), &encrypted).unwrap();
-        
+
+        let (storage_id, encrypted) = crypto
+            .encrypt_chunk(chunk_id.as_bytes(), chunk_data)
+            .unwrap();
+        let decrypted = crypto.decrypt_chunk(&storage_id, &encrypted).unwrap();
+
         assert_eq!(chunk_data.to_vec(), decrypted);
 
         // Test signature
@@ -377,8 +409,9 @@ mod tests {
         crypto.verify(data, &signature).unwrap();
 
         // Test key loading
-        let crypto2 = CryptoEngine::load_repo(&encrypted_key, passphrase, EncryptionMode::Private).unwrap();
-        let decrypted2 = crypto2.decrypt_chunk(chunk_id.as_bytes(), &encrypted).unwrap();
+        let crypto2 =
+            CryptoEngine::load_repo(&encrypted_key, passphrase, EncryptionMode::Private).unwrap();
+        let decrypted2 = crypto2.decrypt_chunk(&storage_id, &encrypted).unwrap();
         assert_eq!(chunk_data.to_vec(), decrypted2);
     }
 }
