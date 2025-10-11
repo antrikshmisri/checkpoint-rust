@@ -106,9 +106,20 @@ pub struct SessionStats {
 pub struct StatsCollector {
     stats: Arc<Mutex<CheckpointStats>>,
     session_start: Instant,
+    #[cfg(not(test))]
+    flush_state: Arc<Mutex<FlushState>>,
+}
+
+#[cfg(not(test))]
+struct FlushState {
+    last_flush: Instant,
+    dirty: bool,
 }
 
 impl StatsCollector {
+    #[cfg(not(test))]
+    const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+
     pub fn new() -> Self {
         let now = SystemTime::now();
         let collector = Self {
@@ -128,8 +139,13 @@ impl StatsCollector {
                 },
             })),
             session_start: Instant::now(),
+            #[cfg(not(test))]
+            flush_state: Arc::new(Mutex::new(FlushState {
+                last_flush: Instant::now(),
+                dirty: false,
+            })),
         };
-        
+
         // Try to load persistent stats (skip in tests)
         #[cfg(not(test))]
         if let Ok(persistent_stats) = collector.load_persistent_stats() {
@@ -143,7 +159,7 @@ impl StatsCollector {
             stats.encryption = persistent_stats.encryption;
             // Keep current session info but update start if this is the first session
         }
-        
+
         collector
     }
 
@@ -169,6 +185,7 @@ impl StatsCollector {
         None
     }
 
+    #[cfg(not(test))]
     fn load_persistent_stats(&self) -> Result<CheckpointStats, Box<dyn std::error::Error>> {
         let stats_path = Self::get_stats_file_path();
         let contents = std::fs::read_to_string(stats_path)?;
@@ -176,23 +193,50 @@ impl StatsCollector {
         Ok(stats)
     }
 
+    #[cfg(not(test))]
     fn save_persistent_stats(&self) -> Result<(), Box<dyn std::error::Error>> {
         let stats_path = Self::get_stats_file_path();
+        if let Some(parent) = stats_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         let stats = self.stats.lock().unwrap().clone();
         let contents = serde_json::to_string_pretty(&stats)?;
         std::fs::write(stats_path, contents)?;
         Ok(())
     }
 
-    fn auto_save(&self) {
-        let _ = self.save_persistent_stats();
+    #[cfg(not(test))]
+    fn flush_now(&self) {
+        if self.save_persistent_stats().is_ok() {
+            if let Ok(mut state) = self.flush_state.lock() {
+                state.dirty = false;
+                state.last_flush = Instant::now();
+            }
+        }
     }
+
+    #[cfg(test)]
+    fn flush_now(&self) {}
+
+    #[cfg(not(test))]
+    fn mark_dirty(&self) {
+        if let Ok(mut state) = self.flush_state.lock() {
+            state.dirty = true;
+            if state.last_flush.elapsed() >= Self::FLUSH_INTERVAL {
+                drop(state);
+                self.flush_now();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn mark_dirty(&self) {}
 
     /// Record a checkpoint operation
     pub fn record_operation(&self, op_type: OperationType, success: bool, duration: Duration) {
         let mut stats = self.stats.lock().unwrap();
         stats.operations.total_operations += 1;
-        
+
         if success {
             stats.operations.successful_operations += 1;
         } else {
@@ -207,14 +251,20 @@ impl StatsCollector {
         }
 
         stats.performance.total_processing_time += duration;
-        stats.performance.average_operation_time = 
-            stats.performance.total_processing_time / stats.operations.total_operations as u32;
+        let total_ops = stats.operations.total_operations as u128;
+        stats.performance.average_operation_time = if total_ops > 0 {
+            let total_nanos = stats.performance.total_processing_time.as_nanos();
+            let avg_nanos = total_nanos / total_ops;
+            let clamped = std::cmp::min(avg_nanos, u64::MAX as u128);
+            Duration::from_nanos(clamped as u64)
+        } else {
+            Duration::from_secs(0)
+        };
         stats.session.last_operation = SystemTime::now();
         stats.session.uptime = self.session_start.elapsed();
-        
-        // Auto-save stats
+
         drop(stats); // Release the lock
-        let _ = self.save_persistent_stats();
+        self.flush_now();
     }
 
     /// Record file processing stats
@@ -222,15 +272,15 @@ impl StatsCollector {
         let mut stats = self.stats.lock().unwrap();
         stats.storage.total_files_processed += 1;
         stats.storage.total_size_processed += size;
-        
+
         drop(stats); // Release the lock
-        self.auto_save();
+        self.mark_dirty();
     }
 
     /// Record chunk creation/storage
     pub fn record_chunk(&self, size: u64, is_duplicate: bool, processing_time: Duration) {
         let mut stats = self.stats.lock().unwrap();
-        
+
         if is_duplicate {
             stats.deduplication.cache_hits += 1;
             stats.deduplication.duplicate_chunks_found += 1;
@@ -250,36 +300,36 @@ impl StatsCollector {
                 stats.storage.largest_chunk_size = size;
             }
 
-            stats.storage.average_chunk_size = 
+            stats.storage.average_chunk_size =
                 stats.storage.total_size_stored as f64 / stats.storage.total_chunks_stored as f64;
         }
 
         // Update deduplication ratio
         let total_chunks = stats.deduplication.cache_hits + stats.deduplication.cache_misses;
         if total_chunks > 0 {
-            stats.deduplication.deduplication_ratio = 
+            stats.deduplication.deduplication_ratio =
                 stats.deduplication.cache_hits as f64 / total_chunks as f64;
-            
+
             let original_size = stats.storage.total_size_processed;
             if original_size > 0 {
-                stats.deduplication.space_saved_percentage = 
+                stats.deduplication.space_saved_percentage =
                     (stats.deduplication.space_saved_bytes as f64 / original_size as f64) * 100.0;
             }
         }
 
         stats.performance.chunking_time += processing_time;
-        
+
         // Update throughput
         let total_time = stats.performance.total_processing_time.as_secs_f64();
         if total_time > 0.0 {
-            stats.performance.throughput_mb_per_sec = 
+            stats.performance.throughput_mb_per_sec =
                 (stats.storage.total_size_processed as f64 / 1024.0 / 1024.0) / total_time;
-            stats.performance.chunks_per_second = 
+            stats.performance.chunks_per_second =
                 stats.storage.total_chunks_created as f64 / total_time;
         }
-        
+
         drop(stats); // Release the lock
-        self.auto_save();
+        self.mark_dirty();
     }
 
     /// Record hashing operation
@@ -291,9 +341,15 @@ impl StatsCollector {
 
     /// Record compression stats
     #[allow(dead_code)]
-    pub fn record_compression(&self, before_size: u64, after_size: u64, duration: Duration, compressed: bool) {
+    pub fn record_compression(
+        &self,
+        before_size: u64,
+        after_size: u64,
+        duration: Duration,
+        compressed: bool,
+    ) {
         let mut stats = self.stats.lock().unwrap();
-        
+
         if compressed {
             stats.compression.compressed_chunks += 1;
             stats.compression.bytes_before_compression += before_size;
@@ -301,14 +357,13 @@ impl StatsCollector {
         } else {
             stats.compression.uncompressed_chunks += 1;
         }
-        
+
         stats.compression.compression_time += duration;
-        
+
         // Update compression ratio
         if stats.compression.bytes_before_compression > 0 {
-            stats.compression.compression_ratio = 
-                stats.compression.bytes_after_compression as f64 / 
-                stats.compression.bytes_before_compression as f64;
+            stats.compression.compression_ratio = stats.compression.bytes_after_compression as f64
+                / stats.compression.bytes_before_compression as f64;
         }
     }
 
@@ -316,7 +371,7 @@ impl StatsCollector {
     #[allow(dead_code)]
     pub fn record_encryption(&self, duration: Duration, operation: EncryptionOperation) {
         let mut stats = self.stats.lock().unwrap();
-        
+
         match operation {
             EncryptionOperation::Encrypt => {
                 stats.encryption.chunks_encrypted += 1;
@@ -333,7 +388,7 @@ impl StatsCollector {
                 stats.encryption.signatures_verified += 1;
             }
         }
-        
+
         stats.performance.encryption_time += duration;
     }
 
@@ -346,7 +401,13 @@ impl StatsCollector {
 
     /// Update storage info
     #[allow(dead_code)]
-    pub fn update_storage_info(&self, packfiles: u64, packfile_size: u64, index_size: u64, manifest_count: u64) {
+    pub fn update_storage_info(
+        &self,
+        packfiles: u64,
+        packfile_size: u64,
+        index_size: u64,
+        manifest_count: u64,
+    ) {
         let mut stats = self.stats.lock().unwrap();
         stats.storage.active_packfiles = packfiles;
         stats.storage.total_packfile_size = packfile_size;
@@ -357,16 +418,16 @@ impl StatsCollector {
     /// Get current stats (thread-safe)
     pub fn get_stats(&self) -> CheckpointStats {
         let mut stats = self.stats.lock().unwrap().clone();
-        
+
         // Update session info
         stats.session.uptime = self.session_start.elapsed();
-        
+
         // Get memory usage (simplified)
         #[cfg(target_os = "macos")]
         {
             stats.session.memory_usage_mb = self.get_memory_usage_mb();
         }
-        
+
         stats
     }
 
@@ -388,9 +449,9 @@ impl StatsCollector {
                 cpu_usage_percentage: 0.0,
             },
         };
-        
+
         drop(stats); // Release the lock
-        
+
         // Clear persistent stats file
         let stats_path = Self::get_stats_file_path();
         let _ = std::fs::remove_file(stats_path);
@@ -399,18 +460,23 @@ impl StatsCollector {
     /// Print detailed statistics report
     pub fn print_detailed_report(&self) {
         let stats = self.get_stats();
-        
+
         println!("🔥 CHECKPOINT PERFORMANCE STATISTICS");
         println!("=====================================");
-        
+
         // Operations Overview
         println!("\n📊 OPERATIONS:");
         println!("  Total Operations: {}", stats.operations.total_operations);
-        println!("  ✅ Successful: {} ({:.1}%)", 
+        println!(
+            "  ✅ Successful: {} ({:.1}%)",
             stats.operations.successful_operations,
             if stats.operations.total_operations > 0 {
-                (stats.operations.successful_operations as f64 / stats.operations.total_operations as f64) * 100.0
-            } else { 0.0 }
+                (stats.operations.successful_operations as f64
+                    / stats.operations.total_operations as f64)
+                    * 100.0
+            } else {
+                0.0
+            }
         );
         println!("  ❌ Failed: {}", stats.operations.failed_operations);
         println!("  📝 Creates: {}", stats.operations.create_operations);
@@ -421,63 +487,119 @@ impl StatsCollector {
         // Storage Stats
         println!("\n💾 STORAGE:");
         println!("  Files Processed: {}", stats.storage.total_files_processed);
-        println!("  Data Processed: {:.2} MB", stats.storage.total_size_processed as f64 / 1024.0 / 1024.0);
-        println!("  Data Stored: {:.2} MB", stats.storage.total_size_stored as f64 / 1024.0 / 1024.0);
+        println!(
+            "  Data Processed: {:.2} MB",
+            stats.storage.total_size_processed as f64 / 1024.0 / 1024.0
+        );
+        println!(
+            "  Data Stored: {:.2} MB",
+            stats.storage.total_size_stored as f64 / 1024.0 / 1024.0
+        );
         println!("  Total Chunks: {}", stats.storage.total_chunks_created);
-        println!("  Avg Chunk Size: {:.1} KB", stats.storage.average_chunk_size / 1024.0);
-        println!("  Chunk Range: {} B - {} KB", 
-            stats.storage.smallest_chunk_size, 
+        println!(
+            "  Avg Chunk Size: {:.1} KB",
+            stats.storage.average_chunk_size / 1024.0
+        );
+        println!(
+            "  Chunk Range: {} B - {} KB",
+            stats.storage.smallest_chunk_size,
             stats.storage.largest_chunk_size / 1024
         );
         println!("  Active Packfiles: {}", stats.storage.active_packfiles);
-        println!("  Packfile Size: {:.2} MB", stats.storage.total_packfile_size as f64 / 1024.0 / 1024.0);
-        println!("  Index Size: {:.2} KB", stats.storage.index_size as f64 / 1024.0);
+        println!(
+            "  Packfile Size: {:.2} MB",
+            stats.storage.total_packfile_size as f64 / 1024.0 / 1024.0
+        );
+        println!(
+            "  Index Size: {:.2} KB",
+            stats.storage.index_size as f64 / 1024.0
+        );
         println!("  Checkpoints: {}", stats.storage.manifest_count);
 
         // Performance
         println!("\n⚡ PERFORMANCE:");
-        println!("  Total Time: {:.2}s", stats.performance.total_processing_time.as_secs_f64());
-        println!("  Avg Operation: {:.2}s", stats.performance.average_operation_time.as_secs_f64());
-        println!("  Throughput: {:.1} MB/s", stats.performance.throughput_mb_per_sec);
+        println!(
+            "  Total Time: {:.2}s",
+            stats.performance.total_processing_time.as_secs_f64()
+        );
+        println!(
+            "  Avg Operation: {:.2}s",
+            stats.performance.average_operation_time.as_secs_f64()
+        );
+        println!(
+            "  Throughput: {:.1} MB/s",
+            stats.performance.throughput_mb_per_sec
+        );
         println!("  Chunks/sec: {:.1}", stats.performance.chunks_per_second);
-        
+
         // Time breakdown
         println!("\n⏱️  TIME BREAKDOWN:");
-        println!("  Chunking: {:.2}s ({:.1}%)", 
+        println!(
+            "  Chunking: {:.2}s ({:.1}%)",
             stats.performance.chunking_time.as_secs_f64(),
-            self.percentage(stats.performance.chunking_time, stats.performance.total_processing_time)
+            self.percentage(
+                stats.performance.chunking_time,
+                stats.performance.total_processing_time
+            )
         );
-        println!("  Hashing: {:.2}s ({:.1}%)", 
+        println!(
+            "  Hashing: {:.2}s ({:.1}%)",
             stats.performance.hashing_time.as_secs_f64(),
-            self.percentage(stats.performance.hashing_time, stats.performance.total_processing_time)
+            self.percentage(
+                stats.performance.hashing_time,
+                stats.performance.total_processing_time
+            )
         );
-        println!("  Encryption: {:.2}s ({:.1}%)", 
+        println!(
+            "  Encryption: {:.2}s ({:.1}%)",
             stats.performance.encryption_time.as_secs_f64(),
-            self.percentage(stats.performance.encryption_time, stats.performance.total_processing_time)
+            self.percentage(
+                stats.performance.encryption_time,
+                stats.performance.total_processing_time
+            )
         );
-        println!("  Compression: {:.2}s ({:.1}%)", 
+        println!(
+            "  Compression: {:.2}s ({:.1}%)",
             stats.performance.compression_time.as_secs_f64(),
-            self.percentage(stats.performance.compression_time, stats.performance.total_processing_time)
+            self.percentage(
+                stats.performance.compression_time,
+                stats.performance.total_processing_time
+            )
         );
-        println!("  I/O: {:.2}s ({:.1}%)", 
+        println!(
+            "  I/O: {:.2}s ({:.1}%)",
             stats.performance.io_time.as_secs_f64(),
-            self.percentage(stats.performance.io_time, stats.performance.total_processing_time)
+            self.percentage(
+                stats.performance.io_time,
+                stats.performance.total_processing_time
+            )
         );
 
         // Deduplication
         println!("\n🔄 DEDUPLICATION:");
-        println!("  Cache Hits: {} ({:.1}%)", 
+        println!(
+            "  Cache Hits: {} ({:.1}%)",
             stats.deduplication.cache_hits,
             if stats.deduplication.cache_hits + stats.deduplication.cache_misses > 0 {
-                (stats.deduplication.cache_hits as f64 / 
-                 (stats.deduplication.cache_hits + stats.deduplication.cache_misses) as f64) * 100.0
-            } else { 0.0 }
+                (stats.deduplication.cache_hits as f64
+                    / (stats.deduplication.cache_hits + stats.deduplication.cache_misses) as f64)
+                    * 100.0
+            } else {
+                0.0
+            }
         );
         println!("  Cache Misses: {}", stats.deduplication.cache_misses);
-        println!("  Duplicate Chunks: {}", stats.deduplication.duplicate_chunks_found);
+        println!(
+            "  Duplicate Chunks: {}",
+            stats.deduplication.duplicate_chunks_found
+        );
         println!("  Unique Chunks: {}", stats.deduplication.unique_chunks);
-        println!("  Dedup Ratio: {:.1}%", stats.deduplication.deduplication_ratio * 100.0);
-        println!("  Space Saved: {:.2} MB ({:.1}%)", 
+        println!(
+            "  Dedup Ratio: {:.1}%",
+            stats.deduplication.deduplication_ratio * 100.0
+        );
+        println!(
+            "  Space Saved: {:.2} MB ({:.1}%)",
             stats.deduplication.space_saved_bytes as f64 / 1024.0 / 1024.0,
             stats.deduplication.space_saved_percentage
         );
@@ -485,29 +607,65 @@ impl StatsCollector {
         // Compression
         if stats.compression.compressed_chunks > 0 {
             println!("\n📦 COMPRESSION:");
-            println!("  Compressed Chunks: {}", stats.compression.compressed_chunks);
-            println!("  Uncompressed Chunks: {}", stats.compression.uncompressed_chunks);
-            println!("  Before: {:.2} MB", stats.compression.bytes_before_compression as f64 / 1024.0 / 1024.0);
-            println!("  After: {:.2} MB", stats.compression.bytes_after_compression as f64 / 1024.0 / 1024.0);
-            println!("  Compression Ratio: {:.1}%", (1.0 - stats.compression.compression_ratio) * 100.0);
-            println!("  Compression Time: {:.2}s", stats.compression.compression_time.as_secs_f64());
+            println!(
+                "  Compressed Chunks: {}",
+                stats.compression.compressed_chunks
+            );
+            println!(
+                "  Uncompressed Chunks: {}",
+                stats.compression.uncompressed_chunks
+            );
+            println!(
+                "  Before: {:.2} MB",
+                stats.compression.bytes_before_compression as f64 / 1024.0 / 1024.0
+            );
+            println!(
+                "  After: {:.2} MB",
+                stats.compression.bytes_after_compression as f64 / 1024.0 / 1024.0
+            );
+            println!(
+                "  Compression Ratio: {:.1}%",
+                (1.0 - stats.compression.compression_ratio) * 100.0
+            );
+            println!(
+                "  Compression Time: {:.2}s",
+                stats.compression.compression_time.as_secs_f64()
+            );
         }
 
         // Encryption
         println!("\n🔐 ENCRYPTION:");
         println!("  Chunks Encrypted: {}", stats.encryption.chunks_encrypted);
         println!("  Chunks Decrypted: {}", stats.encryption.chunks_decrypted);
-        println!("  Signatures Created: {}", stats.encryption.signatures_created);
-        println!("  Signatures Verified: {}", stats.encryption.signatures_verified);
-        println!("  Encryption Time: {:.2}s", stats.encryption.encryption_time.as_secs_f64());
-        println!("  Decryption Time: {:.2}s", stats.encryption.decryption_time.as_secs_f64());
+        println!(
+            "  Signatures Created: {}",
+            stats.encryption.signatures_created
+        );
+        println!(
+            "  Signatures Verified: {}",
+            stats.encryption.signatures_verified
+        );
+        println!(
+            "  Encryption Time: {:.2}s",
+            stats.encryption.encryption_time.as_secs_f64()
+        );
+        println!(
+            "  Decryption Time: {:.2}s",
+            stats.encryption.decryption_time.as_secs_f64()
+        );
 
         // Session
         println!("\n🖥️  SESSION:");
         println!("  Uptime: {:.1}s", stats.session.uptime.as_secs_f64());
         println!("  Memory Usage: {:.1} MB", stats.session.memory_usage_mb);
-        println!("  Started: {}", format_timestamp(stats.session.session_start));
-        println!("  Last Operation: {}", format_timestamp(stats.session.last_operation));
+        println!(
+            "  Started: {}",
+            format_timestamp(stats.session.session_start)
+        );
+        println!(
+            "  Last Operation: {}",
+            format_timestamp(stats.session.last_operation)
+        );
     }
 
     fn percentage(&self, part: Duration, total: Duration) -> f64 {
@@ -519,12 +677,14 @@ impl StatsCollector {
     }
 
     #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
     fn get_memory_usage_mb(&self) -> f64 {
         // Simple memory usage estimate - could be improved with process memory stats
         0.0 // Placeholder
     }
 
     #[cfg(not(target_os = "macos"))]
+    #[allow(dead_code)]
     fn get_memory_usage_mb(&self) -> f64 {
         0.0 // Placeholder for other platforms
     }
@@ -635,6 +795,22 @@ impl Default for EncryptionStats {
             decryption_time: Duration::from_secs(0),
             signatures_created: 0,
             signatures_verified: 0,
+        }
+    }
+}
+
+impl Drop for StatsCollector {
+    fn drop(&mut self) {
+        #[cfg(not(test))]
+        {
+            let should_flush = self
+                .flush_state
+                .lock()
+                .map(|state| state.dirty)
+                .unwrap_or(false);
+            if should_flush {
+                let _ = self.save_persistent_stats();
+            }
         }
     }
 }
